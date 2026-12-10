@@ -23,6 +23,9 @@ const allowedAuthorGithubPairs = [
     ['https://github.com/meteoni', 'https://github.com/meteony'],
     ['https://github.com/getrektbynoob15', 'https://github.com/getrektbynoob20'],
     ['https://github.com/sharexza', 'https://github.com/raviadityasetiawan-oss'],
+    ['https://github.com/its-lemon', 'https://github.com/lemon-web-stack'],
+    ['https://github.com/nottstalgic', 'https://github.com/nghtwre-crypto'],
+    ['https://github.com/danisongit', 'https://github.com/crazyboyybs'],
 ];
 
 type ModAuthorData = {
@@ -838,6 +841,26 @@ function enrichCatalog(
     };
 }
 
+// The app's and each mod's latest version, in the update server's
+// versions.json format. A bare version string can't carry a nuked flag, so a
+// flagged mod's entry takes the catalog's shape.
+function buildVersions(catalog: ReturnType<typeof enrichCatalog>) {
+    const mods: Record<string, any> = {};
+    for (const [id, mod] of Object.entries(catalog.mods)) {
+        const version = mod.metadata.version;
+        const nuked = mod.details.nuked;
+        mods[id] = nuked == null ? version : {
+            metadata: { version },
+            details: { nuked },
+        };
+    }
+
+    return {
+        app: catalog.app,
+        mods,
+    };
+}
+
 function buildExternalCatalog(
     listings: ExternalModListing[],
     language: string,
@@ -929,12 +952,19 @@ async function generateModCatalogs(cache: GitCache) {
 
     const englishCatalogEnriched = enrichCatalog(englishCatalog, enrichment, reviewsByMod, modTimes, cache);
     fs.writeFileSync('catalog.json', JSONcompactNumberArrays(JSONstringifyOrder(englishCatalogEnriched, 2)));
+    fs.writeFileSync('versions.json', JSONstringifyOrder(buildVersions(englishCatalogEnriched), 2));
 
     // The external catalog is written even when it lists nothing, since the
     // app reads a missing document as a failure.
-    const externalListings = await getExternalModListings(new Set(Object.keys(englishCatalog)));
+    const { listings: externalListings, notices: externalNotices } =
+        await getExternalModListings(new Set(Object.keys(englishCatalog)));
     const englishExternalCatalog = buildExternalCatalog(externalListings, 'en-US', enrichment, modSourceUtils);
     fs.writeFileSync('catalog_external.json', JSONcompactNumberArrays(JSONstringifyOrder(englishExternalCatalog, 2)));
+
+    // Posted by the deploy workflow once the catalog is deployed.
+    if (externalNotices.length > 0 && process.env.GITHUB_OUTPUT) {
+        fs.appendFileSync(process.env.GITHUB_OUTPUT, `external-catalog-notices=${JSON.stringify(externalNotices)}\n`);
+    }
 
     const catalogsDir = 'catalogs';
     if (!fs.existsSync(catalogsDir)) {

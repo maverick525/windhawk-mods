@@ -2,7 +2,7 @@
 // @id              spotlight-launcher
 // @name            Spotlight Launcher
 // @description     Application launcher. Alt+Space opens a floating search bar that finds your programs instantly.
-// @version         1.2.0
+// @version         1.3.1
 // @author          David Ravelo
 // @github          https://github.com/DavidRaveloU
 // @include         windhawk.exe
@@ -31,6 +31,10 @@ cannot affect the way Windows works.
 - **Instant, forgiving search.** Case- and accent-insensitive, multi-word and acronym matching, with the
   letters that matched highlighted. Results are ranked by match quality, then by how often and how
   recently you use them, and an app you pick after typing a few words comes first next time.
+- **Your language, with your IME.** Chinese, Japanese, Korean and any other input method work in the
+  bar: the composition appears underlined in the field with the candidates under the caret.
+- **The Windows key, if you prefer it.** Pick **Win** as the shortcut and it opens the bar instead of
+  the Start menu, which stays closed so only one panel appears.
 - **Files, without a second window.** Browse your drives and folders in the bar: locations and drive
   chips, sorting, previews, and rename, copy, terminal and Recycle Bin actions. Narrow the list with
   `*.pdf`, `type:image`, `dir:`, and by size and date too: `size:>10mb`, `modified:today`.
@@ -186,6 +190,7 @@ Copyright (c) 2026-present David Ravelo.
       - ctrl+alt+space: Ctrl + Alt + Space
       - shift+alt+space: Shift + Alt + Space
       - ctrl+shift+space: Ctrl + Shift + Space
+      - win: Win (disables the Windows Start menu)
   - DetailsKey: ctrl+i
     $name: Details panel shortcut
     $description: Key that shows or hides the actions and details panel for the selected app. If you pick Ctrl + Space here, choose a different combination for the main shortcut so the two do not clash.
@@ -298,6 +303,12 @@ Copyright (c) 2026-present David Ravelo.
 #include <wincodec.h>
 #include <commoncontrols.h>
 #include <sddl.h>
+// TSF is what lets an IME (Microsoft Pinyin and friends) compose inside this window instead of
+// dropping the text; imm.h only supplies the WM_IME_SETCONTEXT flag used to hide the legacy
+// composition window.
+#include <msctf.h>
+#include <olectl.h>
+#include <imm.h>
 
 // windows.h defines DrawText as a macro (DrawTextW); it must be removed BEFORE d2d1.h
 // so that ID2D1RenderTarget::DrawText keeps its name.
@@ -1422,6 +1433,7 @@ static const UINT WM_APP_BOOKMARKS = WM_APP + 8;     // a background bookmark lo
 static const UINT WM_APP_RECENT = WM_APP + 9;        // a background recent-files load finished
 static const UINT WM_APP_GLOBAL = WM_APP + 10;       // a partial/final global file search arrived
 static const UINT WM_APP_EVERYTHING = WM_APP + 11;   // Everything answered a "find:" query
+static const UINT WM_APP_STARTSHOWN = WM_APP + 12;   // the Start menu appeared (Windows-key hotkey)
 
 // Start menu reindexing
 static const double kAutoSafetyRescanSec = 600.0;  // fallback in Automatic mode (MSIX apps)
@@ -1440,6 +1452,8 @@ static const UINT_PTR TIMER_GSEARCH = 8;  // debounce for the global "find:" sea
 static const UINT_PTR TIMER_EVFALLBACK = 9;  // "find:" via Everything: fall back if it never answers
 static const UINT_PTR TIMER_WINCLOSE = 10;   // re-read the window list while a closed window disappears
 static const UINT_PTR TIMER_WINACTION = 11;  // verify an async window action once it has landed
+static const UINT_PTR TIMER_STARTCHECK = 12;  // dismiss the Start menu when the Windows key opened it
+static const UINT_PTR TIMER_CLIPRETRY = 13;   // retry opening the clipboard while another process holds it
 static const int HOTKEY_ID = 1;
 
 // ===== Types =====
@@ -1768,6 +1782,7 @@ static ID2D1SolidColorBrush* g_brush = nullptr;
 static ID2D1SolidColorBrush* g_matchBrush = nullptr;
 static ID2D1StrokeStyle* g_roundStroke = nullptr;
 static ID2D1LinearGradientBrush* g_gradBrush = nullptr;  // subtle sheen at the top of the cards
+static ID2D1LinearGradientBrush* g_sheenBrush = nullptr; // white top-to-bottom sheen (Glass/Frosted)
 static ID2D1BitmapBrush* g_thumbBrush = nullptr;  // reused for image previews (device-dependent)
 static ID2D1LinearGradientBrush* g_glow1 = nullptr;      // Aurora effect gradient (accent 1)
 static ID2D1LinearGradientBrush* g_glow2 = nullptr;      // Aurora effect gradient (accent 2)
@@ -1801,6 +1816,9 @@ static ID2D1BitmapBrush* g_backBrush = nullptr;   // brush in surface coordinate
 static ID2D1Bitmap* g_noiseBmp = nullptr;         // grain tile
 static ID2D1BitmapBrush* g_noiseBrush = nullptr;
 static double g_lastHide = -1e9;                  // last time the window was hidden
+// Until this time the bar accepts a focus loss and takes the foreground back: a Windows-key open
+// can race with the Start menu, which steals the focus right after the bar appears.
+static double g_winOpenUntil = 0;
 
 static std::vector<AppEntry> g_apps;
 static std::vector<SearchResult> g_results;
@@ -1890,6 +1908,16 @@ static std::wstring g_text;
 static int g_caret = 0;
 static int g_anchor = 0;
 static float g_inputScroll = 0;
+// IME composition in progress (CJK input), kept apart from g_text until it is committed. The
+// caret rectangle of the composition is where the IME puts its candidate list.
+static std::wstring g_imeComposition;
+static int g_imeCursor = 0;
+static float g_imeX = 0;
+static float g_imeTopY = 0;
+static float g_imeBotY = 0;
+static void TsfSetFocus(bool focused);  // defined with the TSF text store, far below
+// Ends an open IME composition before the text it sits in changes under it.
+static void TsfEndComposition();
 static bool g_caretOn = true;
 
 static int g_sel = 0;
@@ -2388,6 +2416,7 @@ static void LoadSettings() {
     LauncherSettings c;
     std::wstring hk = GetStringSetting(L"Shortcuts.Hotkey");
     UINT mods = 0;
+    UINT vk = VK_SPACE;
     if (hk == L"alt+space") {
         mods = MOD_ALT;
     } else if (hk == L"ctrl+space") {
@@ -2398,11 +2427,16 @@ static void LoadSettings() {
         mods = MOD_SHIFT | MOD_ALT;
     } else if (hk == L"ctrl+shift+space") {
         mods = MOD_CONTROL | MOD_SHIFT;
+    } else if (hk == L"win") {
+        // The Windows key on its own: RegisterHotKey cannot claim it, so the launcher watches the
+        // key with a low-level hook instead (see RegisterLauncherHotkey).
+        mods = 0;
+        vk = VK_LWIN;
     } else {
         mods = MOD_ALT;
     }
     c.hotkeyMods = mods;
-    c.hotkeyVk = VK_SPACE;
+    c.hotkeyVk = vk;
 
     c.verticalPct = std::clamp(GetIntSetting(L"Appearance.VerticalPosition"), 0, 100);
     {
@@ -2889,6 +2923,7 @@ static D2D1_COLOR_F Mix(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b, float t, f
 // Builds the whole palette from the chosen color (background + accents).
 static void LoadPalette() {
     SafeRelease(g_gradBrush);  // the gradients depend on the current palette
+    SafeRelease(g_sheenBrush); // neutral white, but tied to the render target's lifetime
     SafeRelease(g_glow1);
     SafeRelease(g_glow2);
     const int nColors = (int)(sizeof(kColors) / sizeof(kColors[0]));
@@ -5033,6 +5068,15 @@ static std::wstring GenerateEntryId() {
     return buf;
 }
 
+// Record separator for storage joined into a single Wh_SetStringValue. Earlier versions used '\n',
+// which portable Windhawk (its INI backend) turns into spaces, so only the first record came back
+// after a restart. '\x1E' is the ASCII Record Separator control char, which no INI line handling
+// touches and which EscapeStoreField / TrimHistField both strip from user content. Readers accept
+// either character so old data still loads.
+static constexpr wchar_t kStoreRecSep = L'\x1E';
+static constexpr wchar_t kStoreRecSeps[] = L"\n\x1E";
+static constexpr size_t kMaxStoredChars = 32000;  // caps Wh_SetStringValue for portable compat
+
 static std::wstring EscapeStoreField(const std::wstring& s) {
     std::wstring o;
     o.reserve(s.size());
@@ -5041,6 +5085,7 @@ static std::wstring EscapeStoreField(const std::wstring& s) {
         else if (c == L'\n') o += L"\\n";
         else if (c == L'\r') o += L"\\r";
         else if (c == L'\t') o += L"\\t";
+        else if (c == L'\x1E') o += L' ';  // record separator: never emit it as content
         else o += c;
     }
     return o;
@@ -5101,9 +5146,9 @@ static void PruneLearn() {
 static void SaveLearn() {
     std::wstring all;
     for (const LearnEntry& e : g_learn) {
-        if (all.size() > 24000) break;  // one registry value, not a database
+        if (all.size() > kMaxStoredChars - 200) break;  // one Wh_SetStringValue, not a database
         all += std::to_wstring(e.count) + L'\t' + std::to_wstring(e.stamp) + L'\t' +
-               EscapeStoreField(e.app) + L'\t' + EscapeStoreField(e.query) + L'\n';
+               EscapeStoreField(e.app) + L'\t' + EscapeStoreField(e.query) + kStoreRecSep;
     }
     Wh_SetStringValue(LearnKey().c_str(), all.c_str());
 }
@@ -5116,7 +5161,7 @@ static void LoadLearn() {
     const std::wstring all(buf.data(), n);
     size_t start = 0;
     while (start <= all.size()) {
-        const size_t nl = all.find(L'\n', start);
+        const size_t nl = all.find_first_of(kStoreRecSeps, start);
         const std::wstring line =
             all.substr(start, nl == std::wstring::npos ? std::wstring::npos : nl - start);
         start = (nl == std::wstring::npos) ? all.size() + 1 : nl + 1;
@@ -5181,7 +5226,7 @@ static void LoadCustomStore(std::vector<CustomEntry>& out) {
     std::wstring all(buf.data(), n);
     size_t start = 0;
     while (start <= all.size()) {
-        size_t nl = all.find(L'\n', start);
+        size_t nl = all.find_first_of(kStoreRecSeps, start);
         std::wstring line =
             all.substr(start, nl == std::wstring::npos ? std::wstring::npos : nl - start);
         start = (nl == std::wstring::npos) ? all.size() + 1 : nl + 1;
@@ -5210,22 +5255,19 @@ static void LoadCustomStore(std::vector<CustomEntry>& out) {
 [[maybe_unused]] static void SaveCustomStore(const std::vector<CustomEntry>& storeEntries) {
     std::wstring all;
     for (const CustomEntry& e : storeEntries) {
-        if (!all.empty()) all += L'\n';
-        all += EscapeStoreField(e.id);
-        all += L'\t';
-        all += EscapeStoreField(e.name);
-        all += L'\t';
-        all += EscapeStoreField(e.type);
-        all += L'\t';
-        all += EscapeStoreField(e.target);
-        all += L'\t';
-        all += EscapeStoreField(e.args);
-        all += L'\t';
-        all += EscapeStoreField(e.keywords);
-        all += L'\t';
-        all += EscapeStoreField(e.trigger);
-        all += L'\t';
-        all += EscapeStoreField(e.hotkey);
+        std::wstring rec;
+        rec += EscapeStoreField(e.id);       rec += L'\t';
+        rec += EscapeStoreField(e.name);     rec += L'\t';
+        rec += EscapeStoreField(e.type);     rec += L'\t';
+        rec += EscapeStoreField(e.target);   rec += L'\t';
+        rec += EscapeStoreField(e.args);     rec += L'\t';
+        rec += EscapeStoreField(e.keywords); rec += L'\t';
+        rec += EscapeStoreField(e.trigger);  rec += L'\t';
+        rec += EscapeStoreField(e.hotkey);
+        // One Wh_SetStringValue: stop before we exceed what Wh_GetStringValue can read back.
+        if (all.size() + rec.size() + 1 > kMaxStoredChars) break;
+        if (!all.empty()) all += kStoreRecSep;
+        all += rec;
     }
     Wh_SetStringValue(CustomStoreKey().c_str(), all.c_str());
 }
@@ -6072,7 +6114,7 @@ static const size_t kCalcHistMax = 10;
 
 static void TrimHistField(std::wstring& s) {
     for (auto& c : s) {
-        if (c == L'\n' || c == L'\r' || c == L'\t') c = L' ';
+        if (c == L'\n' || c == L'\r' || c == L'\t' || c == L'\x1E') c = L' ';
     }
 }
 
@@ -6084,7 +6126,7 @@ static void LoadCalcHistory() {
     std::wstring all(buf, n);
     size_t start = 0;
     while (start <= all.size() && g_calcHist.size() < kCalcHistMax) {
-        size_t nl = all.find(L'\n', start);
+        size_t nl = all.find_first_of(kStoreRecSeps, start);
         std::wstring line =
             all.substr(start, nl == std::wstring::npos ? std::wstring::npos : nl - start);
         start = (nl == std::wstring::npos) ? all.size() + 1 : nl + 1;
@@ -6111,12 +6153,14 @@ static void LoadCalcHistory() {
 static void SaveCalcHistory() {
     std::wstring all;
     for (size_t i = 0; i < g_calcHist.size(); ++i) {
-        if (i) all += L'\n';
-        all += g_calcHist[i].expr;
-        all += L'\t';
-        all += g_calcHist[i].resFmt;
-        all += L'\t';
-        all += g_calcHist[i].insVal.empty() ? g_calcHist[i].resFmt : g_calcHist[i].insVal;
+        std::wstring rec = g_calcHist[i].expr;
+        rec += L'\t';
+        rec += g_calcHist[i].resFmt;
+        rec += L'\t';
+        rec += g_calcHist[i].insVal.empty() ? g_calcHist[i].resFmt : g_calcHist[i].insVal;
+        if (all.size() + rec.size() + 1 > kMaxStoredChars) break;  // bounded Wh_SetStringValue
+        if (i) all += kStoreRecSep;
+        all += rec;
     }
     Wh_SetStringValue(CalcHistKey().c_str(), all.c_str());
 }
@@ -9899,7 +9943,8 @@ static void ReleaseBackdrop() {
 }
 
 // Recipe for each effect: blur (DIP), saturation (%), tint and grain multiplier,
-// white veil, Aurora gradient and border sheen strength.
+// white veil, Aurora gradient, border sheen strength and a top-to-bottom white sheen
+// (used by Glass to get the "liquid glass" look with light falling on the surface).
 struct EffectParams {
     double sigmaDip;
     int satPct;
@@ -9908,15 +9953,19 @@ struct EffectParams {
     float veil;
     bool glow;
     float rim;
+    float topSheen;
 };
 
 static EffectParams GetEffectParams() {
     switch (g_cfg.effect) {
-        case BgEffect::Mica:    return {70.0, 95, 1.35f, 0.2f, 0.00f, false, 1.0f};
-        case BgEffect::Glass:   return {9.0, 150, 0.45f, 0.0f, 0.00f, false, 2.2f};
-        case BgEffect::Frosted: return {42.0, 100, 0.90f, 0.7f, 0.10f, false, 1.0f};
-        case BgEffect::Aurora:  return {30.0, 135, 0.85f, 0.32f, 0.00f, true, 1.2f};
-        default:                return {30.0, 125, 1.00f, 0.4f, 0.00f, false, 1.0f};
+        case BgEffect::Mica:    return {70.0, 95, 1.35f, 0.2f, 0.00f, false, 1.0f, 0.00f};
+        // Glass: white veil + grain + top sheen give the look of a physical frosted panel
+        // with light catching the upper edge. Values raised from the original tuning after
+        // testing on dark wallpapers, where a subtle sheen is nearly invisible.
+        case BgEffect::Glass:   return {9.0, 150, 0.45f, 0.15f, 0.11f, false, 2.2f, 0.20f};
+        case BgEffect::Frosted: return {42.0, 100, 0.90f, 0.7f, 0.10f, false, 1.0f, 0.04f};
+        case BgEffect::Aurora:  return {30.0, 135, 0.85f, 0.32f, 0.00f, true, 1.2f, 0.00f};
+        default:                return {30.0, 125, 1.00f, 0.4f, 0.00f, false, 1.0f, 0.00f};
     }
 }
 
@@ -10160,6 +10209,9 @@ static void PrepareBackdrop() {
     }
     // DWM must stop compositing the window before capturing, or it shows up in the capture.
     if (IsWindowVisible(g_hwnd)) {
+        // Hand the IME back before the window is hidden: a composition left open would be
+        // committed into a hidden field.
+        TsfSetFocus(false);
         ShowWindow(g_hwnd, SW_HIDE);
         WaitForCompositor();
     } else if (NowSec() - g_lastHide < 0.12) {
@@ -10207,6 +10259,7 @@ static void ReleaseTarget() {
     SafeRelease(g_brush);
     SafeRelease(g_matchBrush);
     SafeRelease(g_gradBrush);
+    SafeRelease(g_sheenBrush);
     SafeRelease(g_thumbBrush);
     SafeRelease(g_glow1);
     SafeRelease(g_glow2);
@@ -10487,6 +10540,9 @@ static void ScheduleFileSearch();
 static void CancelFileSearch();
 
 static void OnTextChanged() {
+    // A composition belongs to the text it was started on: commit it before the query changes
+    // under it, or the IME would keep editing a range that no longer exists.
+    TsfEndComposition();
     CancelConfirm();  // typing disarms a pending destructive command
     g_form = CustomFormState();  // the form belongs to the text that opened it
     // The calculator is debounced: clear its state now so typing feels instant (app searches
@@ -11667,6 +11723,12 @@ static void EnsureGradient() {
     if (!g_pal.light) MakeFadeBrush(g_pal.text, 0.095f, D2D1::Point2F(0, 1), g_gradBrush);
 }
 
+// White top-to-bottom sheen, used by Glass (and lightly by Frosted) to suggest light
+// falling on a physical glass surface. Opacity at draw time is `ep.topSheen * alpha`.
+static void EnsureSheenBrush() {
+    MakeFadeBrush(D2D1::ColorF(1.f, 1.f, 1.f), 1.f, D2D1::Point2F(0, 1), g_sheenBrush);
+}
+
 // Aurora effect: one accent gradient from each corner, fading towards the opposite one.
 static void EnsureGlow() {
     MakeFadeBrush(g_pal.accent, g_pal.light ? 0.34f : 0.40f, D2D1::Point2F(1, 1), g_glow1);
@@ -11860,6 +11922,17 @@ static void DrawCard(float x, float y, float w, float h, float alpha, bool plain
         FillRR(x, y, x + w, y + h, kRadius * s, c, alpha);
     }
 
+    if (ep.topSheen > 0.f) {
+        EnsureSheenBrush();
+        if (g_sheenBrush) {
+            // Goes most of the way down the card so the fade is gentle, not a hard band.
+            g_sheenBrush->SetStartPoint(D2D1::Point2F(x, y));
+            g_sheenBrush->SetEndPoint(D2D1::Point2F(x, y + std::max(1.f, h * 0.9f)));
+            g_sheenBrush->SetOpacity(std::min(1.f, alpha * ep.topSheen));
+            g_rt->FillRoundedRectangle(&card, g_sheenBrush);
+        }
+    }
+
     EnsureGradient();
     if (g_gradBrush) {
         g_gradBrush->SetStartPoint(D2D1::Point2F(x, y));
@@ -12032,6 +12105,10 @@ static void DrawBandEditor(float cx, float cy, float cw) {
     }
     SetBrush(g_pal.text);
     g_rt->DrawTextLayout(D2D1::Point2F(ox, top), tl, g_brush);
+    // The IME candidates hang from the caret of the field being edited.
+    g_imeX = ox + caretX;
+    g_imeTopY = mid - 8 * s;
+    g_imeBotY = mid + 10 * s;
     if (g_caretOn && g_vis != Vis::Hiding) {
         SetBrush(g_pal.text);
         D2D1_RECT_F cr = D2D1::RectF(ox + caretX, mid - 8 * s, ox + caretX + 1.5f * s, mid + 8 * s);
@@ -13101,6 +13178,7 @@ static D2D1_RECT_F HelpTabRect(float cx, float cy, int i) {
 // Labels for the F1 sheet, built from the configured shortcuts so the sheet never shows a
 // combination the user has changed.
 static std::wstring HotkeyHelpText() {
+    if (g_cfg.hotkeyVk == VK_LWIN) return L"Win";
     switch (g_cfg.hotkeyMods) {
         case MOD_CONTROL: return L"Ctrl + Space";
         case MOD_CONTROL | MOD_ALT: return L"Ctrl + Alt + Space";
@@ -13812,7 +13890,28 @@ static void Render() {
         D2D1_RECT_F clip = D2D1::RectF(fieldX, cy, fieldX + fieldW, cy + kBarH * s);
         g_rt->PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
 
-        if (g_text.empty()) {
+        // An IME composition is drawn in the field, at the caret, before it is committed: the
+        // legacy composition window is suppressed (see WM_IME_SETCONTEXT), so this is the only
+        // place the user sees what is being typed.
+        const bool imeHere = !g_imeComposition.empty() && !g_helpOpen && !g_form.active &&
+                             !g_mgr.active && g_bandEdit == BandEdit::None;
+        std::wstring visText = g_text;
+        int visCaret = g_caret;
+        size_t imeFrom = g_text.size();
+        if (imeHere) {
+            // The composition replaces the selection, exactly as the committed text will.
+            const size_t a = (size_t)std::clamp(std::min(g_anchor, g_caret), 0, (int)g_text.size());
+            const size_t b = (size_t)std::clamp(std::max(g_anchor, g_caret), 0, (int)g_text.size());
+            visText = g_text.substr(0, a) + g_imeComposition + g_text.substr(b);
+            imeFrom = a;
+            visCaret = (int)a + std::clamp(g_imeCursor, 0, (int)g_imeComposition.size());
+        }
+        if (visText.empty()) {
+            if (!g_helpOpen && !g_form.active && g_bandEdit == BandEdit::None) {
+                g_imeX = fieldX;
+                g_imeTopY = barMid - 13 * s;
+                g_imeBotY = barMid + 15 * s;
+            }
             SetBrush(g_pal.textDim, 0.85f);
             D2D1_RECT_F r = D2D1::RectF(fieldX, cy, fieldX + fieldW, cy + kBarH * s);
             const wchar_t* ph =
@@ -13830,12 +13929,12 @@ static void Render() {
             }
         } else {
             IDWriteTextLayout* tl = nullptr;
-            g_dw->CreateTextLayout(g_text.c_str(), (UINT32)g_text.size(), g_fmtInput, 10000.f,
+            g_dw->CreateTextLayout(visText.c_str(), (UINT32)visText.size(), g_fmtInput, 10000.f,
                                    kBarH * s, &tl);
             if (tl) {
                 float cxPos = 0, cyTmp = 0;
                 DWRITE_HIT_TEST_METRICS hm = {};
-                tl->HitTestTextPosition((UINT32)g_caret, FALSE, &cxPos, &cyTmp, &hm);
+                tl->HitTestTextPosition((UINT32)visCaret, FALSE, &cxPos, &cyTmp, &hm);
 
                 if (cxPos - g_inputScroll > fieldW - 4 * s) g_inputScroll = cxPos - (fieldW - 4 * s);
                 if (cxPos - g_inputScroll < 0) g_inputScroll = cxPos;
@@ -13844,7 +13943,7 @@ static void Render() {
                 const float ox = fieldX - g_inputScroll;
                 float chh = 26 * s;
 
-                if (g_anchor != g_caret) {
+                if (!imeHere && g_anchor != g_caret) {
                     float ax = 0, ay = 0;
                     DWRITE_HIT_TEST_METRICS hm2 = {};
                     tl->HitTestTextPosition((UINT32)g_anchor, FALSE, &ax, &ay, &hm2);
@@ -13858,15 +13957,38 @@ static void Render() {
                 SetBrush(g_pal.text);
                 g_rt->DrawTextLayout(D2D1::Point2F(ox, cy), tl, g_brush);
 
-                // Inline calculator result, faintly after the typed text.
-                if (GhostShown()) {
+                // The composition is underlined the way every Windows text field marks it.
+                if (imeHere && imeFrom + g_imeComposition.size() <= visText.size()) {
+                    DWRITE_HIT_TEST_METRICS parts[8] = {};
+                    UINT32 pcount = 0;
+                    if (SUCCEEDED(tl->HitTestTextRange((UINT32)imeFrom, (UINT32)g_imeComposition.size(),
+                                                       ox, cy, parts, 8, &pcount))) {
+                        SetBrush(g_pal.text, 0.72f);
+                        for (UINT32 k = 0; k < pcount; ++k) {
+                            const DWRITE_HIT_TEST_METRICS& pt = parts[k];
+                            D2D1_RECT_F ul = D2D1::RectF(pt.left, barMid + chh / 2 + 1 * s,
+                                                         pt.left + pt.width, barMid + chh / 2 + 2.5f * s);
+                            g_rt->FillRectangle(&ul, g_brush);
+                        }
+                    }
+                }
+
+                // Inline calculator result, faintly after the typed text. Not while an IME
+                // composition is open: the text is not settled yet.
+                if (!imeHere && GhostShown()) {
                     float endX = 0, endY = 0;
                     DWRITE_HIT_TEST_METRICS hmEnd = {};
-                    tl->HitTestTextPosition((UINT32)g_text.size(), FALSE, &endX, &endY, &hmEnd);
+                    tl->HitTestTextPosition((UINT32)visText.size(), FALSE, &endX, &endY, &hmEnd);
                     std::wstring ghost = L"   = " + g_calcDisplay;
                     SetBrush(g_pal.textDim, 0.75f);
                     D2D1_RECT_F gr = D2D1::RectF(ox + endX, cy, fieldX + fieldW, cy + kBarH * s);
                     g_rt->DrawText(ghost.c_str(), (UINT32)ghost.size(), g_fmtInput, &gr, g_brush);
+                }
+
+                if (!g_helpOpen && !g_form.active && g_bandEdit == BandEdit::None) {
+                    g_imeX = ox + cxPos;
+                    g_imeTopY = barMid - 13 * s;
+                    g_imeBotY = barMid + 15 * s;
                 }
 
                 if (g_caretOn && !g_helpOpen && !g_form.active && g_bandEdit == BandEdit::None &&
@@ -14539,6 +14661,8 @@ static void ShowLauncher() {
     g_matchBrush->SetColor(&g_pal.match);
 
     g_text.clear();
+    g_imeComposition.clear();
+    g_imeCursor = 0;
     g_caret = g_anchor = 0;
     g_inputScroll = 0;
     g_caretOn = true;
@@ -14630,6 +14754,7 @@ static void ShowLauncher() {
     g_vis = Vis::Showing;
     g_visStart = NowSec();
     g_shownAt = g_visStart;
+    g_winOpenUntil = (g_cfg.hotkeyVk == VK_LWIN) ? g_shownAt + 0.7 : 0;
     g_alpha = 0;
     g_offY = 14.0 * g_scale;
 
@@ -14643,6 +14768,7 @@ static void ShowLauncher() {
         if (prev && prev != g_hwnd) g_prevForeground = prev;
     }
     ForceForeground(g_hwnd);
+    TsfSetFocus(true);
     Sound::Resume();
     Sound::OnOpen();
 
@@ -15360,6 +15486,7 @@ static void EnsureFormFocusVisible() {
 
 static void OpenCustomForm(int idx, const std::wstring& query) {
     if (idx < 0 || idx >= (int)g_cfg.commands.size()) return;
+    TsfEndComposition();  // the form takes over the field the composition was typed in
     const CustomEntry& e = g_cfg.commands[idx];
     CustomFormState st;
     st.active = true;
@@ -15402,6 +15529,7 @@ static void CloseCustomForm() {
 static void MoveFormFocus(int d, bool wrap) {
     const int n = (int)g_form.values.size();
     if (n == 0) return;
+    TsfEndComposition();
     int f = g_form.focus + d;
     if (wrap) {
         f = (f % n + n) % n;
@@ -16144,6 +16272,7 @@ static void CloseManager() {
 }
 
 static void OpenManager() {
+    TsfEndComposition();
     g_mgr = ManagerState();
     g_mgr.active = true;
     g_activator = -1;
@@ -16226,6 +16355,7 @@ static void ManagerFocusField(int f) {
     if (f == g_mgr.field) {
         return;
     }
+    TsfEndComposition();
     g_mgr.field = f;
     std::wstring* v = ManagerFieldText();
     g_mgr.caret = g_mgr.anchor = v ? (int)v->size() : 0;
@@ -16847,6 +16977,7 @@ static void RunConsoleHidden(const wchar_t* exe, const wchar_t* args) {
 // what the mode openers ("Open Windows", "Bookmarks" ...) do on Enter.
 static void EnterActivator(int ai) {
     if (ai < 0 || ai >= kActivatorCount) return;
+    TsfEndComposition();
     g_text = kActivators[ai].trigger;
     g_text += L' ';
     g_caret = g_anchor = (int)g_text.size();
@@ -16982,6 +17113,7 @@ static void StartFileSearch() {
 
 static void FileGoTo(const std::wstring dir, bool record, const std::wstring select) {
     if (dir.empty()) return;
+    TsfEndComposition();  // navigating away clears the query the composition lives in
     if (dir != kPcRoot) {  // the drives view is synthetic; every real folder must exist
         const DWORD at = GetFileAttributesW(dir.c_str());
         if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) return;
@@ -17244,6 +17376,7 @@ static std::wstring AbsFromInput(std::wstring in) {
 
 static void BeginPathEdit() {
     if (!g_fileMode || g_fileCur.empty() || InPcRoot()) return;  // nothing to type in the drives view
+    TsfEndComposition();  // the path field takes the focus next
     g_fileMenuOpen = false;
     g_bandEdit = BandEdit::Path;
     g_bandText = g_fileCur;
@@ -17258,6 +17391,7 @@ static void BeginPathEdit() {
 }
 
 static void BeginRename(const FileEntry& t) {
+    TsfEndComposition();  // the rename field takes the focus next
     g_fileMenuOpen = false;
     g_bandEdit = BandEdit::Rename;
     g_bandTarget = t.path;
@@ -17310,19 +17444,45 @@ static int BandNextWord(int pos) {
     return pos;
 }
 
+// ===== Clipboard capture (WM_CLIPBOARDUPDATE) =====
+// Windows fires WM_CLIPBOARDUPDATE several times per real copy, and the source app often still
+// holds the clipboard for the first few milliseconds. The capture turns on two levers:
+//   * GetClipboardSequenceNumber is a monotonic ticker across the desktop, so repeat notifications
+//     for the same copy are collapsed by caching the last handled value.
+//   * OpenClipboard can fail while another process owns it, but a Sleep loop would freeze the UI
+//     thread exactly while the OLE handoff Chrome and Office use needs the message pump running.
+//     When the open fails, the capture reschedules itself with a Windows timer so the pump stays
+//     alive; a bounded number of retries fire about 15 ms apart.
+// All state is UI-thread only.
+
+static DWORD g_clipSeqLastHandled = 0;
+static int g_clipRetryAttempts = 0;
+static constexpr int kClipRetryMaxAttempts = 8;
+static constexpr UINT kClipRetryIntervalMs = 15;
+
+// User-triggered paste (Ctrl+V into the search field): a single open, no retry needed because
+// the user chose the moment, so a busy clipboard means "try again" not "missed the race".
 static std::wstring ClipboardText() {
     std::wstring r;
     if (!OpenClipboard(g_hwnd)) return r;
-    HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (h) {
-        const wchar_t* p = (const wchar_t*)GlobalLock(h);
-        if (p) {
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) {
             r = p;
             GlobalUnlock(h);
         }
     }
     CloseClipboard();
     return r;
+}
+
+// Two opt-out markers that never require the clipboard to be open: the capture can bail before
+// trying to open at all. Password managers often set the Exclude format.
+static bool HasCheapOptOutMarker() {
+    static const UINT kExclude =
+        RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    static const UINT kIgnore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+    return (kExclude && IsClipboardFormatAvailable(kExclude)) ||
+           (kIgnore && IsClipboardFormatAvailable(kIgnore));
 }
 
 // ===== Clipboard history (opt-in, text and images) =====
@@ -17347,35 +17507,21 @@ static bool ClipHistoryOnDisk() {
     return true;
 }
 
-// True when the app that put the content on the clipboard asked monitors to keep it out of history.
-// Password managers set these, and Windows' own clipboard history honours them. The clipboard can be
-// busy right after a copy, so this retries and, when the flag is there but cannot be read, skips the
-// copy instead of risking a password in the history.
-static bool ClipboardOptedOut() {
-    static const UINT kExclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
-    static const UINT kIgnore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+// Reads the CanIncludeInClipboardHistory DWORD and returns true when it is 0 or unreadable.
+// Assumes the clipboard is already open for g_hwnd: the caller owns opening, retry and closing.
+// Windows' own clipboard history honours this flag, so password managers set it to opt out of
+// both.
+static bool IsHistoryOptedOut() {
     static const UINT kHistory = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
-    if ((kExclude && IsClipboardFormatAvailable(kExclude)) ||
-        (kIgnore && IsClipboardFormatAvailable(kIgnore))) {
-        return true;
-    }
     if (!kHistory || !IsClipboardFormatAvailable(kHistory)) return false;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        if (!OpenClipboard(g_hwnd)) {
-            Sleep(10);
-            continue;
-        }
-        bool optedOut = true;  // unreadable: fail safe
-        if (HANDLE h = GetClipboardData(kHistory)) {
-            if (const DWORD* v = (const DWORD*)GlobalLock(h)) {
-                optedOut = *v == 0;
-                GlobalUnlock(h);
-            }
-        }
-        CloseClipboard();
-        return optedOut;
+    HANDLE h = GetClipboardData(kHistory);
+    if (!h) return true;  // the flag is there but unreadable: fail safe, do not store
+    bool optedOut = true;
+    if (const DWORD* v = (const DWORD*)GlobalLock(h)) {
+        optedOut = (*v == 0);
+        GlobalUnlock(h);
     }
-    return true;  // could not check it: do not store the copy
+    return optedOut;
 }
 
 // Deletes every saved entry and its image, used by "Clear Clipboard History" and when the feature is
@@ -17627,9 +17773,6 @@ static size_t DibBitsOffset(const BITMAPINFOHEADER* bih) {
 }
 
 // Converts a clipboard DIB (CF_DIB or CF_DIBV5) to top-down 32bpp BGRA, scaled down to the storage
-// limit in the same blit. The alpha channel is forced opaque: Windows leaves it at 0 for screenshots
-// and browser copies, which would otherwise be saved as a fully transparent image.
-// Converts a clipboard DIB (CF_DIB or CF_DIBV5) to top-down 32bpp BGRA, scaled down to the storage
 // limit in the same blit. `avail` is the size of the clipboard block: the header's dimensions are
 // checked against it, because another app can publish a header that claims more than it sent. The
 // alpha channel is forced opaque: Windows leaves it at 0 for screenshots and browser copies, which
@@ -17759,77 +17902,171 @@ static void AddClipEntry(std::wstring payload, bool image, int w, int h) {
     RefreshClipList();
 }
 
-// Saves the image on the clipboard, if there is one, as a PNG entry. Returns true when it was added.
-static bool CaptureClipboardImage() {
-    std::vector<uint32_t> px;
-    int w = 0, h = 0;
-    if (!OpenClipboard(g_hwnd)) return false;
-    HANDLE dib = GetClipboardData(CF_DIBV5);
-    if (!dib) dib = GetClipboardData(CF_DIB);
-    if (dib) {
-        const BYTE* base = (const BYTE*)GlobalLock(dib);
-        if (base) {
-            DibToPixels(base, GlobalSize(dib), px, w, h);
-            GlobalUnlock(dib);
-        }
-    }
-    CloseClipboard();
-    if (px.empty() || w <= 0 || h <= 0) return false;
-    const std::wstring dir = ClipImageDir();
-    if (dir.empty()) return false;
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);  // created only when there is something to save
-    wchar_t name[64] = L"";
-    swprintf_s(name, L"%016llx.dat", (unsigned long long)ClipImageHash(px, w, h));
-    const std::wstring file = dir + L"\\" + name;
-    // The name is the content hash, so the same image copied twice reuses its file instead of
-    // encoding it again.
-    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
-        !SaveClipPng(file, px.data(), w, h)) {
-        DeleteFileW(file.c_str());  // never leave a half-written file behind
-        return false;
-    }
-    AddClipEntry(std::wstring(name) + L"|" + std::to_wstring(w) + L"x" + std::to_wstring(h), true,
-                 w, h);
-    return true;
-}
+// What one capture pass found on the clipboard. Only one of text/pixels is populated.
+// A file copied in Explorer arrives as CF_HDROP plus a text fallback with just its name; the path
+// is what we actually want, so File wins over Text when both are present.
+struct ClipCapture {
+    enum Kind { None, Text, File, Image } kind = None;
+    std::wstring text;             // Text or File
+    std::vector<uint32_t> pixels;  // Image, decoded via DibToPixels
+    int width = 0;
+    int height = 0;
+    size_t droppedTextLen = 0;     // set when CF_UNICODETEXT was present but over kMaxClipChars
+};
 
-// Called from WM_CLIPBOARDUPDATE: text wins when the copy has it (a link copied from a browser
-// carries both), otherwise the image is saved. Copies that ask to stay out of clipboard history
-// (password managers and Windows itself) are ignored.
-// A file copied in Explorer publishes its name as text too, which is not useful to paste. The path
-// from CF_HDROP is: Enter pastes it into an address bar, a chat or a terminal.
-static std::wstring ClipboardFirstFile() {
-    std::wstring r;
-    if (!OpenClipboard(g_hwnd)) return r;
+// Reads the current clipboard in priority order: file, text, image. The clipboard must already
+// be open for g_hwnd; the caller owns opening and closing so each capture needs at most one open.
+static void ReadCurrentClipboard(ClipCapture& out) {
     if (HDROP drop = (HDROP)GetClipboardData(CF_HDROP)) {
         const UINT len = DragQueryFileW(drop, 0, nullptr, 0);
         if (len > 0 && len < kMaxClipChars) {
             std::wstring path((size_t)len + 1, L'\0');
             if (DragQueryFileW(drop, 0, &path[0], len + 1) == len) {
                 path.resize(len);
-                r = std::move(path);
+                out.kind = ClipCapture::File;
+                out.text = std::move(path);
+                return;
             }
         }
     }
-    CloseClipboard();
-    return r;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) {
+            // Bounded by the clipboard block size so we never rely on the source app ending the
+            // string with a NUL, and so a huge copy is not duplicated into our heap while the
+            // clipboard is still held. An oversized copy is flagged for logging (see TryCapture)
+            // and the image path is tried as a fallback.
+            const size_t len = wcsnlen(p, GlobalSize(h) / sizeof(wchar_t));
+            if (len > 0 && len <= kMaxClipChars) {
+                out.kind = ClipCapture::Text;
+                out.text.assign(p, len);
+                GlobalUnlock(h);
+                return;
+            }
+            if (len > kMaxClipChars) out.droppedTextLen = len;
+            GlobalUnlock(h);
+        }
+    }
+    HANDLE dib = GetClipboardData(CF_DIBV5);
+    if (!dib) dib = GetClipboardData(CF_DIB);
+    if (!dib) return;
+    const BYTE* base = (const BYTE*)GlobalLock(dib);
+    if (!base) return;
+    DibToPixels(base, GlobalSize(dib), out.pixels, out.width, out.height);
+    GlobalUnlock(dib);
+    if (out.pixels.empty() || out.width <= 0 || out.height <= 0) {
+        out.pixels.clear();
+        out.width = out.height = 0;
+        return;
+    }
+    out.kind = ClipCapture::Image;
 }
 
-static void CaptureClipboard() {
+// Saves an image capture as a PNG and files the entry. The pixels were already extracted inside
+// the open-clipboard window; the slow work (encoding, file I/O) runs out here so the clipboard
+// is released promptly.
+static void FinalizeClipImageEntry(ClipCapture& cap) {
+    const std::wstring dir = ClipImageDir();
+    if (dir.empty()) return;
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);  // created only when there is something to save
+    wchar_t name[64] = L"";
+    swprintf_s(name, L"%016llx.dat",
+               (unsigned long long)ClipImageHash(cap.pixels, cap.width, cap.height));
+    const std::wstring file = dir + L"\\" + name;
+    // The name is the content hash, so the same image copied twice reuses its file instead of
+    // encoding it again.
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        !SaveClipPng(file, cap.pixels.data(), cap.width, cap.height)) {
+        DeleteFileW(file.c_str());  // never leave a half-written file behind
+        return;
+    }
+    AddClipEntry(std::wstring(name) + L"|" + std::to_wstring(cap.width) + L"x" +
+                     std::to_wstring(cap.height),
+                 true, cap.width, cap.height);
+}
+
+// Opens the clipboard once, reads whatever is there, and files the entry. When another process
+// still holds the clipboard, schedules a retry with TIMER_CLIPRETRY so the UI thread keeps
+// pumping messages (a blocking Sleep here can prolong the OLE handoff Chrome and Office use to
+// deliver the data, which is the opposite of helpful). After kClipRetryMaxAttempts retries the
+// copy is skipped with a log line.
+static void TryCapture() {
+    // Shortcut: skip opening at all when the marker is already there. This is an optimisation,
+    // not the authoritative check (see below).
+    if (HasCheapOptOutMarker()) {
+        Wh_Log(L"clipboard: copy skipped, the source app asked to keep it out of history");
+        g_clipRetryAttempts = 0;
+        return;
+    }
+    if (!OpenClipboard(g_hwnd)) {
+        if (++g_clipRetryAttempts <= kClipRetryMaxAttempts) {
+            SetTimer(g_hwnd, TIMER_CLIPRETRY, kClipRetryIntervalMs, nullptr);
+            return;
+        }
+        Wh_Log(L"clipboard: skipped, could not open after %d attempts (clipboard busy)",
+               g_clipRetryAttempts);
+        g_clipRetryAttempts = 0;
+        return;
+    }
+    // Check the cheap markers again inside the open: a password manager can replace the
+    // clipboard between the shortcut above and OpenClipboard. Some password managers set only
+    // the Exclude marker, so the DWORD check (IsHistoryOptedOut) is not enough on its own.
+    const bool optedOut = HasCheapOptOutMarker() || IsHistoryOptedOut();
+    ClipCapture cap;
+    if (!optedOut) ReadCurrentClipboard(cap);
+    CloseClipboard();
+    g_clipRetryAttempts = 0;
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_CLIPRETRY);  // any leftover retry from an earlier copy
+
+    if (optedOut) {
+        Wh_Log(L"clipboard: copy skipped, the source app asked to keep it out of history");
+        return;
+    }
+    if (cap.droppedTextLen > 0) {
+        Wh_Log(L"clipboard: text skipped, %u characters is over the limit of %u",
+               (unsigned)cap.droppedTextLen, (unsigned)kMaxClipChars);
+    }
+    switch (cap.kind) {
+        case ClipCapture::File:
+            AddClipEntry(std::move(cap.text), false, 0, 0);
+            return;
+        case ClipCapture::Text:
+            if (TrimBlanks(cap.text).empty()) return;
+            AddClipEntry(std::move(cap.text), false, 0, 0);
+            return;
+        case ClipCapture::Image:
+            FinalizeClipImageEntry(cap);
+            return;
+        case ClipCapture::None:
+            // If the text was oversized, droppedTextLen already logged it; don't double-log.
+            if (cap.droppedTextLen == 0) {
+                Wh_Log(L"clipboard: nothing saved, no text, file or image could be read");
+            }
+            return;
+    }
+}
+
+// === Public interface, called from the window procedure. ===
+
+// WM_CLIPBOARDUPDATE: Windows posts 2-3 notifications per real copy, so this collapses them by
+// caching the clipboard sequence number of the last copy that was handled.
+static void NotifyClipboardChanged() {
     if (!g_cfg.clipboardHistory) return;
-    if (ClipboardOptedOut()) return;
-    // A file arrives as CF_HDROP plus a text fallback with just its name: keep the path.
-    std::wstring files = ClipboardFirstFile();
-    if (!files.empty()) {
-        AddClipEntry(std::move(files), false, 0, 0);
+    const DWORD seq = GetClipboardSequenceNumber();
+    if (seq == g_clipSeqLastHandled) return;  // duplicate notification for the same copy
+    g_clipSeqLastHandled = seq;
+    g_clipRetryAttempts = 0;  // fresh copy: start the retry budget over
+    TryCapture();
+}
+
+// WM_TIMER with wParam == TIMER_CLIPRETRY: the previous open attempt failed and the clipboard
+// may have been released by now.
+static void OnClipboardRetryTimer() {
+    if (g_hwnd) KillTimer(g_hwnd, TIMER_CLIPRETRY);
+    if (!g_cfg.clipboardHistory) {
+        g_clipRetryAttempts = 0;
         return;
     }
-    std::wstring text = ClipboardText();
-    if (!text.empty() && text.size() <= kMaxClipChars && !TrimBlanks(text).empty()) {
-        AddClipEntry(std::move(text), false, 0, 0);
-        return;
-    }
-    CaptureClipboardImage();
+    TryCapture();
 }
 
 // Removes the selected clipboard entry (Ctrl+Shift+R while "clip:" is active).
@@ -18455,6 +18692,7 @@ static void LaunchSelected() {
 // Switches between the app list and the file browser (folder button in the search bar).
 static void ToggleFileMode() {
     if (!g_fileMode && !g_cfg.filesEnabled) return;  // the file browser is turned off
+    TsfEndComposition();  // switching modes clears the query under the composition
     g_fileMode = !g_fileMode;
     // The preview belongs to the file that was open: leaving the browser closes it, or it would come
     // back later showing whatever row is selected then - a folder, which has nothing to preview.
@@ -19628,8 +19866,201 @@ static int HitRow(int mx, int my) {
 
 // ===== Window =====
 
+// ---- The Windows key as the launcher shortcut ----------------------------------------------
+// RegisterHotKey cannot claim Win on its own, and Windows opens the Start menu on the key-up, so
+// the key is watched with a low-level hook: a Win press that was not followed by another key
+// opens the launcher, and (when the user asked for it) an unassigned mask key is injected before
+// the real key-up so Windows cancels the Start menu. IAppVisibility is the fallback for the cases
+// where Start still appears: it reports when the Start menu is shown, and the bar dismisses it.
+static HANDLE g_winKeyThread = nullptr;
+static DWORD g_winKeyThreadId = 0;
+static IAppVisibility* g_appVisibility = nullptr;
+static DWORD g_appVisibilityCookie = 0;
+
+static bool StartMenuVisible() {
+    BOOL visible = FALSE;
+    return g_appVisibility && SUCCEEDED(g_appVisibility->IsLauncherVisible(&visible)) && visible;
+}
+
+// Sends Esc to the Start menu, and only to it: the foreground window has to be the Start menu's
+// own process, or the keystroke would land in whatever else took the focus.
+static void DismissStartMenu() {
+    if (!StartMenuVisible()) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    bool isStart = false;
+    if (HANDLE proc = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+        WCHAR imgPath[MAX_PATH];
+        DWORD sz = ARRAYSIZE(imgPath);
+        if (QueryFullProcessImageNameW(proc, 0, imgPath, &sz)) {
+            const WCHAR* leaf = wcsrchr(imgPath, L'\\');
+            leaf = leaf ? leaf + 1 : imgPath;
+            isStart = _wcsicmp(leaf, L"startmenuexperiencehost.exe") == 0;
+        }
+        CloseHandle(proc);
+    }
+    if (!isStart) return;
+    INPUT keys[2] = {};
+    keys[0].type = keys[1].type = INPUT_KEYBOARD;
+    keys[0].ki.wVk = keys[1].ki.wVk = VK_ESCAPE;
+    keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, keys, sizeof(INPUT));
+}
+
+struct StartVisibilityWatcher final : IAppVisibilityEvents {
+    std::atomic<ULONG> refs{1};
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(IAppVisibilityEvents)) {
+            *out = static_cast<IAppVisibilityEvents*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+    IFACEMETHODIMP AppVisibilityOnMonitorChanged(HMONITOR, MONITOR_APP_VISIBILITY,
+                                                 MONITOR_APP_VISIBILITY) override {
+        return S_OK;
+    }
+    IFACEMETHODIMP LauncherVisibilityChange(BOOL visible) override {
+        if (visible && g_cfg.hotkeyVk == VK_LWIN) {
+            if (HWND wnd = g_hwnd) PostMessageW(wnd, WM_APP_STARTSHOWN, 0, 0);
+        }
+        return S_OK;
+    }
+};
+
+static void WatchStart() {
+    if (g_appVisibility) return;
+    if (FAILED(CoCreateInstance(__uuidof(AppVisibility), nullptr, CLSCTX_INPROC_SERVER,
+                                __uuidof(IAppVisibility), (void**)&g_appVisibility)) ||
+        !g_appVisibility) {
+        return;
+    }
+    StartVisibilityWatcher* watcher = new StartVisibilityWatcher();
+    if (FAILED(g_appVisibility->Advise(watcher, &g_appVisibilityCookie))) {
+        g_appVisibility->Release();
+        g_appVisibility = nullptr;
+    }
+    watcher->Release();
+}
+
+static void UnwatchStart() {
+    if (g_appVisibility) {
+        g_appVisibility->Unadvise(g_appVisibilityCookie);
+        g_appVisibility->Release();
+        g_appVisibility = nullptr;
+        g_appVisibilityCookie = 0;
+    }
+}
+
+// This runs in the input pipeline: no locks, no disk, no waiting, and it reads only its own state.
+// It decides whether the press was the Windows key on its own and posts the launcher message; the
+// "ignored in fullscreen" rule is applied by the window when it handles WM_HOTKEY, so the hook
+// never reads the configuration or the window state.
+static LRESULT CALLBACK WinKeyHookProc(int nCode, WPARAM wp, LPARAM lp) {
+    static bool winDown = false, alone = false;
+    static DWORD lastDown = 0;
+    if (nCode == HC_ACTION && lp) {
+        const KBDLLHOOKSTRUCT* key = (const KBDLLHOOKSTRUCT*)lp;
+        if (!(key->flags & LLKHF_INJECTED)) {
+            const bool win = key->vkCode == VK_LWIN || key->vkCode == VK_RWIN;
+            const bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+            if (win && down) {
+                // After Win+L the key-up happens on the lock screen, unseen: winDown alone cannot
+                // be trusted, so a fresh press resets "alone".
+                if (!winDown || lastDown != key->vkCode) {
+                    winDown = true;
+                    alone = true;
+                }
+            } else if (win) {
+                const bool open = winDown && alone;
+                winDown = false;
+                if (open) {
+                    // An unassigned mask key between the press and the real Win key-up makes
+                    // Windows cancel the Start menu while the key is still released normally.
+                    INPUT mask[2] = {};
+                    mask[0].type = mask[1].type = INPUT_KEYBOARD;
+                    mask[0].ki.wVk = mask[1].ki.wVk = 0xE8;
+                    mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(2, mask, sizeof(INPUT));
+                    if (HWND wnd = g_hwnd) PostMessageW(wnd, WM_HOTKEY, HOTKEY_ID, 0);
+                }
+            } else if (down) {
+                alone = false;
+            }
+            lastDown = down ? key->vkCode : 0;
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
+// The hook belongs to the thread that installed it: it is published here for the caller to read
+// once the ready event is set, and only this thread ever unhooks it. A thread that exits late can
+// therefore never remove a hook installed by a newer one.
+static HHOOK g_winKeyInstalled = nullptr;
+
+static DWORD WINAPI WinKeyThreadProc(LPVOID ready) {
+    MSG msg;
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // create the message queue
+    const HHOOK hook =
+        SetWindowsHookExW(WH_KEYBOARD_LL, WinKeyHookProc, GetModuleHandleW(nullptr), 0);
+    g_winKeyInstalled = hook;
+    SetEvent((HANDLE)ready);
+    if (hook) {
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            DispatchMessageW(&msg);
+        }
+        UnhookWindowsHookEx(hook);
+    }
+    return 0;
+}
+
+static void UninstallWinKeyHook() {
+    UnwatchStart();
+    if (!g_winKeyThread) return;
+    PostThreadMessageW(g_winKeyThreadId, WM_QUIT, 0, 0);
+    // Bounded so a settings change or the unload can never freeze. Because the hook is owned by the
+    // thread, a thread that overruns cannot affect a newer one; its handle is left open rather than
+    // closing one that may still be in use.
+    if (WaitForSingleObject(g_winKeyThread, 2000) == WAIT_OBJECT_0) {
+        CloseHandle(g_winKeyThread);
+    } else {
+        Wh_Log(L"Win key hook thread did not stop in time");
+    }
+    g_winKeyThread = nullptr;
+    g_winKeyThreadId = 0;
+    g_winKeyInstalled = nullptr;
+}
+
 static bool RegisterLauncherHotkey() {
     UnregisterHotKey(g_hwnd, HOTKEY_ID);
+    UninstallWinKeyHook();
+    if (g_cfg.hotkeyVk == VK_LWIN) {
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ready) return false;
+        g_winKeyInstalled = nullptr;
+        g_winKeyThread = CreateThread(nullptr, 0, WinKeyThreadProc, ready, 0, &g_winKeyThreadId);
+        // Bounded: the thread signals as soon as it tried to install the hook, and publishes it in
+        // g_winKeyInstalled. If the event never arrives, report the failure instead of leaving the
+        // UI thread waiting for something that will not come.
+        const bool started =
+            g_winKeyThread && WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0;
+        CloseHandle(ready);
+        if (!started || !g_winKeyInstalled) {
+            UninstallWinKeyHook();  // let the thread go and release whatever it installed
+            return false;
+        }
+        WatchStart();
+        return true;
+    }
     if (!RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotkeyMods | MOD_NOREPEAT, g_cfg.hotkeyVk)) {
         return false;
     }
@@ -19638,13 +20069,21 @@ static bool RegisterLauncherHotkey() {
 
 static volatile LONG g_hotkeyWarnUp = 0;
 
-static DWORD WINAPI HotkeyWarningThread(LPVOID) {
+static DWORD WINAPI HotkeyWarningThread(LPVOID param) {
+    // param carries whether the failing shortcut is the Windows key: it fails by installing a hook,
+    // not by being taken by another application, so the text has to say something else.
+    const bool winKey = param != nullptr;
     MessageBoxW(nullptr,
-                L"Spotlight Launcher could not register the keyboard shortcut because another "
-                L"application is already using it (for example, Alt + Space is also the system "
-                L"shortcut for a window's menu).\n\n"
-                L"Change the shortcut in the mod settings or free that shortcut in the other "
-                L"application.",
+                winKey
+                    ? L"Spotlight Launcher could not start listening for the Windows key: another "
+                      L"program may be blocking it, or the system refused the keyboard hook.\n\n"
+                      L"Pick a different shortcut in the mod settings, or restart Windhawk and try "
+                      L"again."
+                    : L"Spotlight Launcher could not register the keyboard shortcut because another "
+                      L"application is already using it (for example, Alt + Space is also the system "
+                      L"shortcut for a window's menu).\n\n"
+                      L"Change the shortcut in the mod settings or free that shortcut in the other "
+                      L"application.",
                 L"Spotlight Launcher", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
     InterlockedExchange(&g_hotkeyWarnUp, 0);
     return 0;
@@ -19657,14 +20096,574 @@ static void RegisterHotkeyOrWarn() {
         // User-triggered settings changes can call this repeatedly: keep a single warning visible
         // instead of stacking one box per change.
         if (InterlockedCompareExchange(&g_hotkeyWarnUp, 1, 0) == 0) {
-            HANDLE th = CreateThread(nullptr, 0, HotkeyWarningThread, nullptr, 0, nullptr);
+            HANDLE th = CreateThread(nullptr, 0, HotkeyWarningThread,
+                                     (LPVOID)(INT_PTR)(g_cfg.hotkeyVk == VK_LWIN ? 1 : 0), 0,
+                                     nullptr);
             if (th) CloseHandle(th);
         }
     }
 }
 
+// ===== IME input (CJK and every other IME) ===================================================
+// A plain Win32 window that only handles WM_CHAR never sees what an IME produces: the IME talks
+// to the focused window through a text store, and without one the composition is either dropped
+// or drawn in the legacy floating window that has nothing to do with this UI. Implementing
+// ITextStoreACP gives the IME a real document to compose into, and ITfContextOwnerCompositionSink
+// turns the composition on and off, so the text appears in the search field as it is typed, with
+// the candidates hanging from the caret.
+//
+// The composition is kept apart from g_text (g_imeComposition) and only committed on
+// OnEndComposition: the query, the calculator and every result stay untouched until the user
+// accepts the candidate.
+static void CommitImeText(const std::wstring& s) {
+    if (s.empty()) return;
+    if (g_form.active) {
+        FormReplaceSelection(s);
+    } else if (g_mgr.active && g_mgr.editing && g_mgr.field != kMgrFieldHotkey) {
+        ManagerReplaceSelection(s);
+    } else if (g_bandEdit != BandEdit::None) {
+        if (g_bandEdit == BandEdit::Rename) {
+            // A committed characters goes through the same filter the typed one would meet.
+            std::wstring clean;
+            clean.reserve(s.size());
+            for (const wchar_t ch : s) {
+                if (!wcschr(L"\\/:*?\"<>|", ch)) clean.push_back(ch);
+            }
+            if (!clean.empty()) BandReplace(clean);
+        } else {
+            BandReplace(s);
+        }
+    } else {
+        ReplaceSelection(s);
+    }
+}
+
+// The plain text the IME composes into: the search field only. Every other text surface (form,
+// manager, band editor) keeps its own document and would need its own store to receive IME text;
+// an empty document there makes the IME commit through CommitImeText instead.
+static const std::wstring& ActivePlainText(int& outCaret, int& outAnchor) {
+    if (!g_form.active && !g_mgr.active && g_bandEdit == BandEdit::None) {
+        outCaret = g_caret;
+        outAnchor = g_anchor;
+        return g_text;
+    }
+    outCaret = 0;
+    outAnchor = 0;
+    static const std::wstring kEmpty;
+    return kEmpty;
+}
+
+class TsfTextStore final : public ITextStoreACP, public ITfContextOwnerCompositionSink {
+public:
+    TsfTextStore() = default;
+    ~TsfTextStore() {
+        if (m_sink) { m_sink->Release(); m_sink = nullptr; }
+    }
+
+    void ResetComposition() {
+        m_composing = false;
+        m_compStart = 0;
+        m_compEnd = 0;
+        m_selStart = 0;
+        m_selEnd = 0;
+        g_imeComposition.clear();
+        g_imeCursor = 0;
+    }
+
+    // True while the IME has a composition open, even before it contains a character.
+    bool Composing() const { return m_composing; }
+
+    void NotifyTextAndSelectionChanged() {
+        if (!m_sink || m_inEditSession || m_composing) return;
+        if (m_sinkMask & TS_AS_SEL_CHANGE) m_sink->OnSelectionChange();
+        if (m_sinkMask & TS_AS_LAYOUT_CHANGE) m_sink->OnLayoutChange(TS_LC_CHANGE, 1);
+    }
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, __uuidof(ITextStoreACP))) {
+            *ppv = static_cast<ITextStoreACP*>(this);
+        } else if (IsEqualIID(riid, __uuidof(ITfContextOwnerCompositionSink))) {
+            *ppv = static_cast<ITfContextOwnerCompositionSink*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    // ITextStoreACP
+    STDMETHODIMP AdviseSink(REFIID riid, IUnknown* punk, DWORD dwMask) override {
+        if (!punk) return E_INVALIDARG;
+        if (!IsEqualIID(riid, __uuidof(ITextStoreACPSink))) return E_INVALIDARG;
+        ITextStoreACPSink* sink = nullptr;
+        if (FAILED(punk->QueryInterface(__uuidof(ITextStoreACPSink), (void**)&sink))) {
+            return E_NOINTERFACE;
+        }
+        if (m_sink) {
+            if (m_sink == sink) {
+                m_sinkMask = dwMask;
+                sink->Release();
+                return S_OK;
+            }
+            sink->Release();
+            return CONNECT_E_ADVISELIMIT;
+        }
+        m_sink = sink;
+        m_sinkMask = dwMask;
+        return S_OK;
+    }
+    STDMETHODIMP UnadviseSink(IUnknown* punk) override {
+        if (!punk || !m_sink) return CONNECT_E_NOCONNECTION;
+        if (m_sink) { m_sink->Release(); m_sink = nullptr; }
+        m_sinkMask = 0;
+        return S_OK;
+    }
+    STDMETHODIMP RequestLock(DWORD dwLockFlags, HRESULT* phrSession) override {
+        if (!phrSession) return E_INVALIDARG;
+        if (!m_sink) return E_UNEXPECTED;
+        if (m_lockType != 0) {
+            if (dwLockFlags & TS_LF_SYNC) {
+                *phrSession = TS_E_SYNCHRONOUS;
+                return S_OK;
+            }
+            m_lockQueue.push_back(dwLockFlags);
+            *phrSession = TS_S_ASYNC;
+            return S_OK;
+        }
+        m_lockType = dwLockFlags & TS_LF_READWRITE;
+        if (m_lockType == 0) m_lockType = TS_LF_READ;
+        m_inEditSession = true;
+        *phrSession = m_sink->OnLockGranted(m_lockType);
+        m_inEditSession = false;
+        m_lockType = 0;
+        while (!m_lockQueue.empty()) {
+            const DWORD nextFlags = m_lockQueue.front();
+            m_lockQueue.pop_front();
+            m_lockType = nextFlags & TS_LF_READWRITE;
+            if (m_lockType == 0) m_lockType = TS_LF_READ;
+            m_inEditSession = true;
+            m_sink->OnLockGranted(m_lockType);
+            m_inEditSession = false;
+            m_lockType = 0;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP GetStatus(TS_STATUS* pdcs) override {
+        if (!pdcs) return E_INVALIDARG;
+        pdcs->dwDynamicFlags = 0;
+        pdcs->dwStaticFlags = 0;
+        return S_OK;
+    }
+    STDMETHODIMP QueryInsert(LONG acpTestStart, LONG acpTestEnd, ULONG,
+                             LONG* pacpResultStart, LONG* pacpResultEnd) override {
+        const LONG len = (LONG)CurrentDoc().size();
+        const LONG s = std::clamp(acpTestStart, (LONG)0, len);
+        const LONG e = std::clamp(acpTestEnd, s, len);
+        if (pacpResultStart) *pacpResultStart = s;
+        if (pacpResultEnd) *pacpResultEnd = e;
+        return S_OK;
+    }
+    STDMETHODIMP GetSelection(ULONG ulIndex, ULONG ulCount, TS_SELECTION_ACP* pSelection,
+                              ULONG* pcFetched) override {
+        if (!pcFetched) return E_INVALIDARG;
+        *pcFetched = 0;
+        if (m_lockType == 0) return TS_E_NOLOCK;
+        if (ulIndex != TF_DEFAULT_SELECTION && ulIndex != 0) return TS_E_NOSELECTION;
+        if (ulCount == 0 || !pSelection) return S_OK;
+        if (m_composing) {
+            // The selection can outlive the text it pointed at; TSF must never see a position past
+            // the end of the document.
+            const LONG len = (LONG)CurrentDoc().size();
+            pSelection[0].acpStart = std::clamp(m_selStart, (LONG)0, len);
+            pSelection[0].acpEnd = std::clamp(m_selEnd, pSelection[0].acpStart, len);
+        } else {
+            int c = 0, a = 0;
+            ActivePlainText(c, a);
+            pSelection[0].acpStart = std::min(c, a);
+            pSelection[0].acpEnd = std::max(c, a);
+        }
+        pSelection[0].style.ase = TS_AE_END;
+        pSelection[0].style.fInterimChar = FALSE;
+        *pcFetched = 1;
+        return S_OK;
+    }
+    STDMETHODIMP SetSelection(ULONG ulCount, const TS_SELECTION_ACP* pSelection) override {
+        if ((m_lockType & TS_LF_READWRITE) != TS_LF_READWRITE) return TS_E_NOLOCK;
+        if (ulCount == 0 || !pSelection) return E_INVALIDARG;
+        const LONG len = (LONG)CurrentDoc().size();
+        const LONG s = std::clamp(pSelection[0].acpStart, (LONG)0, len);
+        const LONG e = std::clamp(pSelection[0].acpEnd, s, len);
+        if (m_composing) {
+            m_selStart = s;
+            m_selEnd = e;
+            g_imeCursor = std::clamp((int)(e - m_compStart), 0, (int)g_imeComposition.size());
+        } else if (!g_form.active && !g_mgr.active && g_bandEdit == BandEdit::None) {
+            g_anchor = (int)s;
+            g_caret = (int)e;
+        }
+        MarkDirty();
+        return S_OK;
+    }
+    STDMETHODIMP GetText(LONG acpStart, LONG acpEnd, WCHAR* pchPlain, ULONG cchPlainReq,
+                         ULONG* pcchPlainRet, TS_RUNINFO* prgRunInfo, ULONG cRunInfoReq,
+                         ULONG* pcRunInfoRet, LONG* pacpNext) override {
+        if (m_lockType == 0) return TS_E_NOLOCK;
+        const std::wstring doc = CurrentDoc();
+        const LONG len = (LONG)doc.size();
+        if (acpStart < 0 || acpStart > len) return TS_E_INVALIDPOS;
+        LONG end = (acpEnd < 0) ? len : std::min(acpEnd, len);
+        if (end < acpStart) end = acpStart;
+        const ULONG avail = (ULONG)(end - acpStart);
+        const ULONG copyLen = pchPlain ? std::min(avail, cchPlainReq) : 0;
+        if (copyLen > 0 && pchPlain) {
+            memcpy(pchPlain, doc.data() + acpStart, copyLen * sizeof(WCHAR));
+        }
+        if (pcchPlainRet) *pcchPlainRet = copyLen;
+        if (prgRunInfo && cRunInfoReq > 0) {
+            prgRunInfo[0].uCount = copyLen;
+            prgRunInfo[0].type = TS_RT_PLAIN;
+            if (pcRunInfoRet) *pcRunInfoRet = 1;
+        } else if (pcRunInfoRet) {
+            *pcRunInfoRet = 0;
+        }
+        if (pacpNext) *pacpNext = acpStart + (LONG)copyLen;
+        return S_OK;
+    }
+    STDMETHODIMP SetText(DWORD, LONG acpStart, LONG acpEnd, const WCHAR* pchText, ULONG cch,
+                         TS_TEXTCHANGE* pChange) override {
+        if ((m_lockType & TS_LF_READWRITE) != TS_LF_READWRITE) return TS_E_NOLOCK;
+        const std::wstring ins(pchText ? pchText : L"", cch);
+        if (m_composing) {
+            // The IME edits the composition only: g_text keeps the text before and after it.
+            int c = 0, a = 0;
+            const std::wstring& base = ActivePlainText(c, a);
+            const LONG basePre = (LONG)std::min(c, a);
+            const LONG basePostStart = (LONG)std::max(c, a);
+            std::wstring doc = base.substr(0, basePre) + g_imeComposition + base.substr(basePostStart);
+            const LONG len = (LONG)doc.size();
+            const LONG s = std::clamp(acpStart, (LONG)0, len);
+            LONG e = std::clamp(acpEnd, s, len);
+            doc.replace((size_t)s, (size_t)(e - s), ins);
+            LONG newCompEnd = std::max(m_compStart, m_compEnd - (e - s) + (LONG)cch);
+            if (m_compStart == 0 && m_compEnd == 0 && g_imeComposition.empty()) {
+                m_compStart = s;
+                newCompEnd = s + (LONG)cch;
+            }
+            // The rebuilt document can be shorter than where the composition started (the query was
+            // replaced or cleared without ending it): clamp instead of slicing out of range, which
+            // would throw std::out_of_range out of this COM callback and kill the process.
+            const LONG docLen = (LONG)doc.size();
+            m_compStart = std::clamp(m_compStart, (LONG)0, docLen);
+            m_compEnd = std::clamp(newCompEnd, m_compStart, docLen);
+            g_imeComposition = doc.substr((size_t)m_compStart, (size_t)(m_compEnd - m_compStart));
+            m_selStart = m_selEnd = s + (LONG)cch;
+            g_imeCursor = std::clamp((int)(m_selEnd - m_compStart), 0, (int)g_imeComposition.size());
+            if (pChange) {
+                pChange->acpStart = s;
+                pChange->acpOldEnd = e;
+                pChange->acpNewEnd = s + (LONG)cch;
+            }
+        } else {
+            const LONG len = (LONG)CurrentDoc().size();
+            const LONG s = std::clamp(acpStart, (LONG)0, len);
+            const LONG e = std::clamp(acpEnd, s, len);
+            if (!ins.empty()) CommitImeText(ins);
+            m_selStart = m_selEnd = s + (LONG)cch;
+            if (pChange) {
+                pChange->acpStart = s;
+                pChange->acpOldEnd = e;
+                pChange->acpNewEnd = s + (LONG)cch;
+            }
+        }
+        MarkDirty();
+        return S_OK;
+    }
+    STDMETHODIMP GetFormattedText(LONG, LONG, IDataObject**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetEmbedded(LONG, REFGUID, REFIID, IUnknown**) override { return E_NOTIMPL; }
+    STDMETHODIMP QueryInsertEmbedded(const GUID*, const FORMATETC*, BOOL* pfInsertable) override {
+        if (pfInsertable) *pfInsertable = FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP InsertEmbedded(DWORD, LONG, LONG, IDataObject*, TS_TEXTCHANGE*) override {
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP InsertTextAtSelection(DWORD dwFlags, const WCHAR* pchText, ULONG cch,
+                                       LONG* pacpStart, LONG* pacpEnd,
+                                       TS_TEXTCHANGE* pChange) override {
+        if ((m_lockType & TS_LF_READWRITE) != TS_LF_READWRITE) return TS_E_NOLOCK;
+        TS_SELECTION_ACP sel = {};
+        ULONG fetched = 0;
+        if (FAILED(GetSelection(TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched == 0) {
+            return TS_E_NOSELECTION;
+        }
+        LONG s = sel.acpStart, e = sel.acpEnd;
+        QueryInsert(s, e, cch, &s, &e);
+        if (dwFlags & TS_IAS_QUERYONLY) {
+            if (pacpStart) *pacpStart = s;
+            if (pacpEnd) *pacpEnd = e;
+            return S_OK;
+        }
+        TS_TEXTCHANGE tc = {};
+        const HRESULT hr = SetText(0, s, e, pchText, cch, &tc);
+        if (SUCCEEDED(hr)) {
+            if (pChange) *pChange = tc;
+            if (pacpStart) *pacpStart = tc.acpStart;
+            if (pacpEnd) *pacpEnd = tc.acpNewEnd;
+        }
+        return hr;
+    }
+    STDMETHODIMP InsertEmbeddedAtSelection(DWORD, IDataObject*, LONG*, LONG*, TS_TEXTCHANGE*) override {
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP RequestSupportedAttrs(DWORD, ULONG, const TS_ATTRID*) override { return S_OK; }
+    STDMETHODIMP RequestAttrsAtPosition(LONG, ULONG, const TS_ATTRID*, DWORD) override { return S_OK; }
+    STDMETHODIMP RequestAttrsTransitioningAtPosition(LONG, ULONG, const TS_ATTRID*, DWORD) override {
+        return S_OK;
+    }
+    STDMETHODIMP FindNextAttrTransition(LONG, LONG, ULONG, const TS_ATTRID*, DWORD, LONG* pacpNext,
+                                        BOOL* pfFound, LONG* plFoundOffset) override {
+        if (pacpNext) *pacpNext = 0;
+        if (pfFound) *pfFound = FALSE;
+        if (plFoundOffset) *plFoundOffset = 0;
+        return S_OK;
+    }
+    STDMETHODIMP RetrieveRequestedAttrs(ULONG, TS_ATTRVAL*, ULONG* pcFetched) override {
+        if (pcFetched) *pcFetched = 0;
+        return S_OK;
+    }
+    STDMETHODIMP GetEndACP(LONG* pacp) override {
+        if (m_lockType == 0) return TS_E_NOLOCK;
+        if (!pacp) return E_INVALIDARG;
+        *pacp = (LONG)CurrentDoc().size();
+        return S_OK;
+    }
+    STDMETHODIMP GetActiveView(TsViewCookie* pvcView) override {
+        if (!pvcView) return E_INVALIDARG;
+        *pvcView = 1;
+        return S_OK;
+    }
+    STDMETHODIMP GetACPFromPoint(TsViewCookie, const POINT*, DWORD, LONG*) override {
+        return E_NOTIMPL;
+    }
+    // The candidate list hangs from the caret: the IME asks for that rectangle in screen pixels.
+    STDMETHODIMP GetTextExt(TsViewCookie vcView, LONG, LONG, RECT* prc, BOOL* pfClipped) override {
+        if (vcView != 1 || !prc) return E_INVALIDARG;
+        if (!g_hwnd) return E_FAIL;
+        POINT tl = {(LONG)std::lround(g_imeX), (LONG)std::lround(g_imeTopY)};
+        POINT br = {(LONG)std::lround(g_imeX) + 2, (LONG)std::lround(g_imeBotY)};
+        ClientToScreen(g_hwnd, &tl);
+        ClientToScreen(g_hwnd, &br);
+        prc->left = tl.x;
+        prc->top = tl.y;
+        prc->right = br.x;
+        prc->bottom = br.y;
+        if (pfClipped) *pfClipped = FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP GetScreenExt(TsViewCookie vcView, RECT* prc) override {
+        if (vcView != 1 || !prc) return E_INVALIDARG;
+        if (!g_hwnd) return E_FAIL;
+        GetClientRect(g_hwnd, prc);
+        POINT tl = {prc->left, prc->top};
+        POINT br = {prc->right, prc->bottom};
+        ClientToScreen(g_hwnd, &tl);
+        ClientToScreen(g_hwnd, &br);
+        prc->left = tl.x;
+        prc->top = tl.y;
+        prc->right = br.x;
+        prc->bottom = br.y;
+        return S_OK;
+    }
+    STDMETHODIMP GetWnd(TsViewCookie vcView, HWND* phwnd) override {
+        if (vcView != 1 || !phwnd) return E_INVALIDARG;
+        *phwnd = g_hwnd;
+        return S_OK;
+    }
+
+    // ITfContextOwnerCompositionSink
+    STDMETHODIMP OnStartComposition(ITfCompositionView*, BOOL* pfOk) override {
+        if (pfOk) *pfOk = TRUE;
+        int c = 0, a = 0;
+        ActivePlainText(c, a);
+        m_composing = true;
+        m_compStart = std::min(c, a);
+        m_compEnd = m_compStart;
+        m_selStart = m_compStart;
+        m_selEnd = m_compStart;
+        g_imeComposition.clear();
+        g_imeCursor = 0;
+        MarkDirty();
+        return S_OK;
+    }
+    STDMETHODIMP OnUpdateComposition(ITfCompositionView*, ITfRange* pRangeNew) override {
+        if (pRangeNew) {
+            ITfRangeACP* acp = nullptr;
+            if (SUCCEEDED(pRangeNew->QueryInterface(__uuidof(ITfRangeACP), (void**)&acp))) {
+                LONG s = 0, cch = 0;
+                if (SUCCEEDED(acp->GetExtent(&s, &cch))) {
+                    m_compStart = std::max((LONG)0, s);
+                    m_compEnd = m_compStart + std::max((LONG)0, cch);
+                    int c = 0, a = 0;
+                    const std::wstring& base = ActivePlainText(c, a);
+                    const std::wstring doc = base.substr(0, (size_t)std::min(c, a)) + g_imeComposition +
+                                             base.substr((size_t)std::max(c, a));
+                    // Same defensive clamp as SetText: the range has to stay inside the document.
+                    m_compStart = std::clamp(m_compStart, (LONG)0, (LONG)doc.size());
+                    m_compEnd = std::clamp(m_compEnd, m_compStart, (LONG)doc.size());
+                    g_imeComposition = doc.substr((size_t)m_compStart, (size_t)(m_compEnd - m_compStart));
+                }
+                acp->Release();
+            }
+        }
+        MarkDirty();
+        return S_OK;
+    }
+    STDMETHODIMP OnEndComposition(ITfCompositionView*) override {
+        const std::wstring committed = g_imeComposition;
+        m_composing = false;
+        m_compStart = 0;
+        m_compEnd = 0;
+        g_imeComposition.clear();
+        g_imeCursor = 0;
+        if (!committed.empty()) {
+            CommitImeText(committed);
+        }
+        MarkDirty();
+        return S_OK;
+    }
+
+private:
+    std::wstring CurrentDoc() const {
+        int c = 0, a = 0;
+        const std::wstring& base = ActivePlainText(c, a);
+        if (!m_composing) return base;
+        return base.substr(0, (size_t)std::min(c, a)) + g_imeComposition +
+               base.substr((size_t)std::max(c, a));
+    }
+
+    volatile LONG m_ref = 1;
+    ITextStoreACPSink* m_sink = nullptr;
+    DWORD m_sinkMask = 0;
+    DWORD m_lockType = 0;
+    bool m_inEditSession = false;
+    std::deque<DWORD> m_lockQueue;
+    bool m_composing = false;
+    LONG m_compStart = 0;
+    LONG m_compEnd = 0;
+    LONG m_selStart = 0;
+    LONG m_selEnd = 0;
+};
+
+static ITfThreadMgr* g_tsfMgr = nullptr;
+static TfClientId g_tsfClientId = 0;
+static ITfDocumentMgr* g_tsfDocMgr = nullptr;
+static ITfContext* g_tsfContext = nullptr;
+static TfEditCookie g_tsfEditCookie = 0;
+static TsfTextStore* g_tsfStore = nullptr;
+
+// Called once, on the UI thread (which is the one with its own message queue and an STA).
+static void TsfInit() {
+    if (g_tsfMgr) return;
+    if (FAILED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                __uuidof(ITfThreadMgr), (void**)&g_tsfMgr)) || !g_tsfMgr) {
+        return;
+    }
+    if (FAILED(g_tsfMgr->Activate(&g_tsfClientId))) {
+        g_tsfMgr->Release();
+        g_tsfMgr = nullptr;
+        return;
+    }
+    if (FAILED(g_tsfMgr->CreateDocumentMgr(&g_tsfDocMgr)) || !g_tsfDocMgr) {
+        g_tsfMgr->Deactivate();
+        g_tsfMgr->Release();
+        g_tsfMgr = nullptr;
+        return;
+    }
+    g_tsfStore = new TsfTextStore();
+    if (FAILED(g_tsfDocMgr->CreateContext(g_tsfClientId, 0,
+                                          static_cast<ITextStoreACP*>(g_tsfStore),
+                                          &g_tsfContext, &g_tsfEditCookie)) ||
+        !g_tsfContext || FAILED(g_tsfDocMgr->Push(g_tsfContext))) {
+        if (g_tsfContext) { g_tsfContext->Release(); g_tsfContext = nullptr; }
+        g_tsfStore->Release();
+        g_tsfStore = nullptr;
+        g_tsfDocMgr->Release();
+        g_tsfDocMgr = nullptr;
+        g_tsfMgr->Deactivate();
+        g_tsfMgr->Release();
+        g_tsfMgr = nullptr;
+    }
+}
+
+static void TsfShutdown() {
+    if (g_tsfDocMgr) {
+        g_tsfDocMgr->Pop(TF_POPF_ALL);
+    }
+    if (g_tsfContext) { g_tsfContext->Release(); g_tsfContext = nullptr; }
+    if (g_tsfDocMgr) { g_tsfDocMgr->Release(); g_tsfDocMgr = nullptr; }
+    if (g_tsfStore) { g_tsfStore->Release(); g_tsfStore = nullptr; }
+    if (g_tsfMgr) {
+        g_tsfMgr->Deactivate();
+        g_tsfMgr->Release();
+        g_tsfMgr = nullptr;
+    }
+    g_tsfClientId = 0;
+}
+
+// Gives the IME the document while the bar is open, and takes it away before it is hidden: an
+// abandoned composition would otherwise be committed into a bar the user cannot see.
+static void TsfSetFocus(bool focused) {
+    if (!g_tsfMgr) return;
+    if (focused && g_tsfDocMgr) {
+        g_tsfMgr->SetFocus(g_tsfDocMgr);
+        if (g_tsfStore) g_tsfStore->NotifyTextAndSelectionChanged();
+    } else {
+        if (g_tsfStore) g_tsfStore->ResetComposition();
+        g_tsfMgr->SetFocus(nullptr);
+    }
+}
+
+// Ends an open IME composition before the document it belongs to changes under it (the query is
+// cleared, another field takes over, the mouse switches modes...). TerminateComposition makes the
+// IME close its own composition, which fires OnEndComposition and commits the text into the field
+// that was being edited, so nothing is cut from the wrong query. If the composition cannot be
+// terminated, it is dropped: losing a half-typed word beats keeping a range that no longer exists.
+static void TsfEndComposition() {
+    if (!g_tsfContext || !g_tsfStore || !g_tsfStore->Composing()) return;
+    ITfContextOwnerCompositionServices* svc = nullptr;
+    if (SUCCEEDED(g_tsfContext->QueryInterface(__uuidof(ITfContextOwnerCompositionServices),
+                                               (void**)&svc)) &&
+        svc) {
+        svc->TerminateComposition(nullptr);
+        svc->Release();
+        return;
+    }
+    if (g_tsfStore) g_tsfStore->ResetComposition();
+}
+
 static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_SETFOCUS:
+            TsfSetFocus(true);
+            break;
+        case WM_KILLFOCUS:
+            TsfSetFocus(false);
+            break;
+        case WM_IME_SETCONTEXT:
+            // The composition is drawn inside the field; the legacy composition window would
+            // float over the bar with its own font, colours and position.
+            lp &= ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+
         case WM_HOTKEY:
             if (wp == HOTKEY_ID) {
                 // Respect the "Disable in fullscreen" toggle: while a fullscreen window is
@@ -19674,12 +20673,42 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     return 0;
                 }
                 ToggleLauncher();
+                if (g_cfg.hotkeyVk == VK_LWIN && g_vis != Vis::Hidden) {
+                    // The mask key normally keeps Start closed; if it still opened, check shortly
+                    // after and close it. It takes a moment for the shell to report it.
+                    SetTimer(hwnd, TIMER_STARTCHECK, 200, nullptr);
+                }
+            }
+            return 0;
+
+        case WM_APP_STARTSHOWN:
+            // The Start menu appeared while the bar is open (Windows-key shortcut): close it and
+            // keep the bar in front, so only one panel is on screen.
+            if (g_cfg.hotkeyVk == VK_LWIN) {
+                if (g_vis != Vis::Hidden && NowSec() - g_shownAt < 0.35) {
+                    DismissStartMenu();
+                    ForceForeground(hwnd);
+                } else if (g_vis != Vis::Hidden || NowSec() - g_lastHide < 0.5) {
+                    if (g_vis != Vis::Hidden) HideLauncher();
+                    DismissStartMenu();
+                } else if (!(g_cfg.disableFullscreen && IsForegroundFullscreen())) {
+                    ToggleLauncher();
+                    SetTimer(hwnd, TIMER_STARTCHECK, 200, nullptr);
+                }
             }
             return 0;
 
         case WM_TIMER:
             if (wp == TIMER_FRAME) {
                 OnFrame();
+            } else if (wp == TIMER_STARTCHECK) {
+                KillTimer(g_hwnd, TIMER_STARTCHECK);
+                if (g_vis != Vis::Hidden && StartMenuVisible()) {
+                    DismissStartMenu();
+                    ForceForeground(hwnd);
+                }
+            } else if (wp == TIMER_CLIPRETRY) {
+                OnClipboardRetryTimer();
             } else if (wp == TIMER_COPY) {
                 KillTimer(g_hwnd, TIMER_COPY);
                 MarkDirty();  // redraw without the "Copied" flash
@@ -19750,6 +20779,14 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && g_vis != Vis::Hidden && !IgnoreFocusLoss() &&
                 NowSec() - g_shownAt > 0.15) {
+                // A Windows-key open can race with the Start menu, which takes the foreground a
+                // moment after the bar appears. That is not the user clicking away: close the menu
+                // and take the focus back instead of disappearing.
+                if (NowSec() < g_winOpenUntil) {
+                    if (StartMenuVisible()) DismissStartMenu();
+                    ForceForeground(hwnd);
+                    return 0;
+                }
                 HideLauncher();
             } else if (LOWORD(wp) == WA_ACTIVE && g_cfg.disableFullscreen &&
                        g_vis != Vis::Hidden && IsForegroundFullscreen()) {
@@ -19917,7 +20954,14 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return 0;
         }
 
+        case WM_RBUTTONDOWN:
+            // Mouse clicks are not consumed by the IME, so a click can change the field while a
+            // composition is still open: commit it first, the same as with the left button.
+            TsfEndComposition();
+            break;
+
         case WM_LBUTTONDOWN: {
+            TsfEndComposition();  // the click can move the caret, switch mode or open a menu
             if (g_helpOpen) {
                 float hx = 0, hy = 0;
                 MainOrigin(hx, hy);
@@ -20222,7 +21266,7 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return 0;
 
         case WM_CLIPBOARDUPDATE:
-            CaptureClipboard();
+            NotifyClipboardChanged();
             return 0;
 
         case WM_COPYDATA: {
@@ -20346,6 +21390,7 @@ static DWORD WINAPI UiThreadProc(LPVOID) {
         return 1;
     }
     LiveCreate(hInst);
+    TsfInit();
 
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
                       (void**)&g_d2d);
@@ -20400,7 +21445,9 @@ static DWORD WINAPI UiThreadProc(LPVOID) {
     ++g_bookmarkGen;  // a load still in flight must not touch a dying window
     ++g_recentGen;    // same for Recent files
     UnregisterHotKey(g_hwnd, HOTKEY_ID);
+    UninstallWinKeyHook();
     Sound::Shutdown();
+    TsfShutdown();
     LiveDestroy();
     DestroyWindow(g_hwnd);
     g_hwnd = nullptr;
